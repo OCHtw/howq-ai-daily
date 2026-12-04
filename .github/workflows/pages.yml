@@ -11,7 +11,7 @@ on:
         type: boolean
         default: true
   schedule:
-    - cron: '0 16 * * 6' # Sunday 00:00 Asia/Taipei (UTC+8)
+    - cron: '0 19 * * 0,3' # Monday & Thursday 03:00 Asia/Taipei (UTC+8)
 
 permissions:
   contents: read
