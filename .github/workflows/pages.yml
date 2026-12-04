@@ -5,6 +5,13 @@ on:
     branches:
       - master
   workflow_dispatch:
+    inputs:
+      full_build:
+        description: 'Force full build (ignore previous site cache)'
+        type: boolean
+        default: true
+  schedule:
+    - cron: '0 16 * * 6' # Sunday 00:00 Asia/Taipei (UTC+8)
 
 permissions:
   contents: read
@@ -18,7 +25,6 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -30,8 +36,22 @@ jobs:
           java-version: '25'
           cache: maven
 
+      - name: Restore JBake site and content store
+        if: ${{ github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && inputs.full_build) }}
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            target/website
+            target/jbake-ci-state
+          key: jbake-site-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            jbake-site-v1-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Build JBake site
-        run: mvn -B clean package
+        id: bake
+        env:
+          FORCE_FULL: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full_build) }}
+        run: python3 .github/scripts/jbake_ci.py
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
@@ -41,14 +61,21 @@ jobs:
         with:
           path: target/website
 
+      - name: Save JBake site and content store
+        if: ${{ steps.bake.outputs.cacheable == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            target/website
+            target/jbake-ci-state
+          key: jbake-site-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+
   deploy:
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-
     runs-on: ubuntu-latest
     needs: build
-
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
