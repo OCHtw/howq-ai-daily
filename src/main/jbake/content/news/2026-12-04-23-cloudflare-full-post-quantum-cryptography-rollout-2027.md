@@ -8,7 +8,7 @@ category=AI影響
 tags=資安
 source_name=Yahoo News
 source_url=https://hk.news.yahoo.com/cloudflare-%E5%AE%A3%E4%BD%88-2027-%E5%B9%B4%E5%85%A8%E9%9D%A2%E8%BD%89%E7%94%A8%E5%BE%8C%E9%87%8F%E5%AD%90%E5%AF%86%E7%A2%BC-153922900.html
-image=https://s.yimg.com/lo/mysterio/api/71632f2d43535547d53612e00d45f2f7450e8c312aa3839de4b98b37a6f7f7e3/lightyear_networkapi/resizefill_w1200%3Bquality_80%3Bformat_jpg/https%3A%2F%2Fmedia.zenfs.com%2Fen%2Fnewmobilelife_722%2F5fad9f3c0d52df790ea1bb7de0954169.png_up.jpg
+image=https://s.yimg.com/lo/mysterio/api/b6141ef8cf5c422f4c841a48ef296c648224d043c6ca82397f199dd6069a8970/lightyear_networkapi/resizefill_w1200%3Bquality_80%3Bformat_webp/https%3A%2F%2Fmedia.zenfs.com%2Fen%2Fnewmobilelife_722%2F772db9885ba6e4cd9b98ced8ecbb3e03.jpg
 summary=Cloudflare 網誌宣佈，將全面轉用後量子密碼學的目標由 2029 年提前至 2027 年，較原定計劃早兩年。公司將分階段升級內部系統及產品，並要求關鍵供應商採用後量子密碼學。 為何提前兩年 Cloudflare 表示，量子電腦及 AI 加速的研究是加快轉型的兩大原因。美國國家安全局（NSA）、網絡安全及基礎設施安全局（CISA）與國家網絡總監辦公室（ONCD）的聯合聲明，亦促使公司提前完成日期。 聯合聲明指出，新發現影響部分現行密碼學的安全性，但目前評估認為近期進展未構成即時而廣泛的威脅。聲明同時要求業界與政府迅速升級數碼基礎設施。 先加密後認證 目前 Cloudflare 網絡上由瀏覽器產生的人類連線，已有 73% 使用後量子加密。公司先升級加密，是因為加密流量今日可以被錄下，留待日後破解；需要長期保持私密的流量，因此現時便需要後量子加密。 認證則用來確認通訊對象的身份，即使日後被破解，也不會洩露已發生的對話，因此原本可以稍後處理。不過，AI 加速研究改變了公司的判斷。Cloudflare 與 Chrome 合作的後量子 Merkle Tree Certificates（MTC）試點，亦已於今年成功完成。
 tldr1=2026 年底前支援後量子密碼學；2027 年第一季準備好簽發 MTC，首批預計於年初簽發
 tldr2=2027 年第二季內部及客戶介面將全面支援後量子 JWT，以及後量子加密與認證的 TLS 和 SSH；2027 年內所有產品及內部基建全面轉用，關鍵供應商亦須採用。
@@ -57,7 +57,6 @@ MTC（Merkle Tree Certificates）將憑證簽發、透明度日誌與撤銷機�
 | **憑證更新方式** | 憑證有效期間不變，到期前由伺服器透過 ACME 等協定重新向 CA 申請並換發新憑證。 | 憑證有效期大幅縮短（如數天至兩週），CA 定期產生新的樹快照（Landmark）並由伺服器自動輪換包含證明。 |
 | **憑證撤銷機制** | 依賴 CRL（憑證撤銷清單）或 OCSP，存在資料膨脹、快取延遲與隱私洩漏等問題。 | 採「短效期＋停止續發」模式，若憑證遭撤銷或出問題，CA 只需在下一輪樹快照停止更新證明，舊憑證即自然失效。 |
 | **客戶端儲存需求** | 僅需內建根憑證公鑰，無需定期同步大量日誌狀態。 | 客戶端（如瀏覽器）需透過安全通道定期同步最新的已簽章樹根（Landmarks），對離線或舊裝置較不友善。 |
-```[cite: 4]
 
 
 ### 關鍵設計解析
