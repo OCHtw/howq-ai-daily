@@ -24,3 +24,8 @@ preview=亞馬遜首款自研開放權重模型 Ergo 躍居全球開放權重模
 
 > 小編就是需要這種美系開源，不用聰明只要能找出問題即可。
 
+
+### 延伸閱讀
+
+<a href="https://www.bnext.com.tw/article/93304/amazon-ergo-open-weight-model-trainium3sr?utm_source=howqpon.com" target="_blank" rel="noopener noreferrer">亞馬遜發表1.1兆參數開源模型Ergo！攜自研晶片Trainium3SR，寫程式效能稱霸美系開源 ↗</a>
+
