@@ -1,0 +1,343 @@
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import org.jbake.app.Oven;
+import org.jbake.app.DBUtil;
+import org.jbake.app.configuration.JBakeConfigurationFactory;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.security.MessageDigest;
+import java.util.*;
+import java.util.concurrent.Executors;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
+
+/** Local-only watcher. The existing GitHub Actions workflow is unchanged. */
+public class LocalPreview {
+    private static final List<String> AGGREGATES = List.of("content/news/index.md", "content/search.md", "content/llms.md");
+    private static final List<String> REQUIRED = List.of("index.html", "news/index.html", "tags/index.html", "search.json", "sitemap.xml", "llms.txt");
+    private static final Pattern DELIMITER = Pattern.compile("(?m)^~{6,}[ \\t]*\\r?$");
+    private static final Pattern ARTICLE = Pattern.compile("content/(posts|news)/[^/]+\\.md");
+    private static final Set<String> SAFE = Set.of("title", "summary", "preview", "dateModified", "source_date", "source_name", "source_url", "image", "cover", "category");
+    private final Path source, workspace, stage, site, db;
+    private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
+    private volatile boolean ready;
+    private boolean persistent = true;
+    private Map<String, Entry> previous;
+
+    record Entry(String hash, Map<String, String> metadata) {}
+    record Stamp(long size, java.nio.file.attribute.FileTime time) {}
+    enum Mode { NONE, ASSETS, INCREMENTAL, FULL }
+
+    LocalPreview(Path project, Path workingDir) {
+        source = project.resolve("src/main/jbake");
+        workspace = workingDir.resolve("howq-local-preview");
+        stage = workspace.resolve("source");
+        site = workspace.resolve("website");
+        // JBake 2.7 uses the DB name as a relative path as well as a name.
+        db = workingDir.resolve("howq-local-preview-db");
+    }
+
+    public static void main(String[] args) throws Exception {
+        if (args.length == 1 && args[0].equals("--self-test")) { selfTest(); return; }
+        if (args.length != 1) throw new IllegalArgumentException("Expected project base directory");
+        Path project = Path.of(args[0]).toAbsolutePath().normalize();
+        Path work = Path.of("").toAbsolutePath().normalize();
+        if (!work.equals(project.resolve("target"))) throw new IllegalStateException("Run with working directory project/target");
+        new LocalPreview(project, work).run();
+    }
+
+    void run() throws Exception {
+        if (!Files.isRegularFile(source.resolve("jbake.properties"))) throw new IOException("Missing JBake source: " + source);
+        Files.createDirectories(workspace);
+        // Never let two local preview processes share a database or website.
+        try (var channel = java.nio.channels.FileChannel.open(workspace.resolve("preview.lock"), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+             var processLock = channel.tryLock()) {
+            if (processLock == null) throw new IllegalStateException("Local preview is already running");
+            runServer();
+        }
+    }
+
+    void runServer() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 8820), 0);
+        server.createContext("/", this::serve);
+        var executor = Executors.newFixedThreadPool(4);
+        server.setExecutor(executor);
+        server.start();
+        System.out.println("[preview] http://localhost:8820/ (stop with STS Terminate)");
+        try {
+            // First run is always full: avoid a stale on-disk preview after restart.
+            Map<String, Stamp> observed = stamps();
+            rebuild(snapshot());
+            long lastChange = System.nanoTime();
+            boolean pending = false;
+            for (;;) {
+                Thread.sleep(500);
+                Map<String, Stamp> current = stamps();
+                if (!current.equals(observed)) {
+                    observed = current;
+                    lastChange = System.nanoTime();
+                    pending = true;
+                }
+                if (pending && System.nanoTime() - lastChange >= 2_000_000_000L) {
+                    // If a save occurs during snapshot/build, the next poll sees it.
+                    try {
+                        rebuild(snapshot());
+                    } catch (IOException e) {
+                        System.err.println("[preview] Snapshot failed; retrying after quiet period: " + e);
+                        lastChange = System.nanoTime();
+                        continue;
+                    }
+                    pending = false;
+                }
+            }
+        } finally {
+            server.stop(0);
+            executor.shutdownNow();
+        }
+    }
+
+    private Map<String, Stamp> stamps() throws IOException {
+        Map<String, Stamp> result = new TreeMap<>();
+        try (Stream<Path> stream = Files.walk(source)) {
+            for (Path p : stream.filter(Files::isRegularFile).toList()) {
+                try {
+                    BasicFileAttributes a = Files.readAttributes(p, BasicFileAttributes.class);
+                    result.put(relative(source, p), new Stamp(a.size(), a.lastModifiedTime()));
+                } catch (NoSuchFileException ignored) { /* atomic editor save */ }
+            }
+        }
+        return result;
+    }
+
+    private Map<String, Entry> snapshot() throws IOException {
+        Map<String, Entry> result = new TreeMap<>();
+        try (Stream<Path> stream = Files.walk(source)) {
+            for (Path p : stream.filter(Files::isRegularFile).toList()) {
+                String name = relative(source, p);
+                byte[] bytes = Files.readAllBytes(p);
+                result.put(name, new Entry(hash(bytes), article(name) ? metadata(new String(bytes, StandardCharsets.UTF_8)) : null));
+            }
+        }
+        return result;
+    }
+
+    static String relative(Path base, Path p) { return base.relativize(p).toString().replace('\\', '/'); }
+    static String hash(byte[] data) {
+        try { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data)); }
+        catch (Exception e) { throw new IllegalStateException(e); }
+    }
+    static boolean article(String name) { return ARTICLE.matcher(name).matches() && !AGGREGATES.contains(name); }
+    static Map<String, String> metadata(String text) {
+        if (text.startsWith("\uFEFF")) text = text.substring(1);
+        var match = DELIMITER.matcher(text);
+        if (!match.find()) return null;
+        Map<String, String> result = new TreeMap<>();
+        for (String line : text.substring(0, match.start()).split("\\R")) {
+            if (line.isBlank()) continue;
+            int i = line.indexOf('=');
+            if (i < 1 || result.put(line.substring(0, i).strip(), line.substring(i + 1).strip()) != null) return null;
+        }
+        return result;
+    }
+    static boolean ordinary(String name, Entry entry) {
+        if (entry == null || entry.metadata == null) return false;
+        var m = entry.metadata;
+        return (name.startsWith("content/posts/") ? "post" : "news").equals(m.get("type"))
+            && "published".equals(m.get("status")) && m.getOrDefault("date", "").matches("\\d{4}-\\d{2}-\\d{2}")
+            && m.keySet().stream().noneMatch(k -> Set.of("uri", "sourceuri", "noextensionuri", "extension", "output", "slug").contains(k.toLowerCase(Locale.ROOT)));
+    }
+    static boolean safeMetadata(String key) {
+        return SAFE.contains(key) || key.matches("tldr(?:[1-9]|1[0-9]|20)") || key.matches("faq(?:[1-9]|1[0-9]|20)(?:Question|Answer)");
+    }
+    static boolean simpleAsset(String name) {
+        return name.startsWith("assets/") && Arrays.stream(name.split("/")).noneMatch(x -> x.startsWith("."))
+            && name.toLowerCase(Locale.ROOT).matches(".*\\.(css|js|mjs|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf)$");
+    }
+    static Set<String> changes(Map<String, Entry> old, Map<String, Entry> now) {
+        Set<String> result = new TreeSet<>(now.keySet());
+        result.removeIf(k -> Objects.equals(old.get(k), now.get(k)));
+        return result;
+    }
+    static Mode decide(Map<String, Entry> old, Map<String, Entry> now) {
+        if (old == null || !now.keySet().containsAll(old.keySet())) return Mode.FULL;
+        Set<String> changed = changes(old, now);
+        if (changed.isEmpty()) return Mode.NONE;
+        boolean assetsOnly = true;
+        for (String name : changed) {
+            if (simpleAsset(name)) continue;
+            assetsOnly = false;
+            if (!article(name) || !ordinary(name, now.get(name))) return Mode.FULL;
+            if (old.containsKey(name)) {
+                if (!ordinary(name, old.get(name))) return Mode.FULL;
+                var a = old.get(name).metadata; var b = now.get(name).metadata;
+                Set<String> keys = new HashSet<>(a.keySet()); keys.addAll(b.keySet());
+                for (String k : keys) if (!Objects.equals(a.get(k), b.get(k)) && !safeMetadata(k)) return Mode.FULL;
+            }
+        }
+        return assetsOnly ? Mode.ASSETS : Mode.INCREMENTAL;
+    }
+
+    private void rebuild(Map<String, Entry> now) {
+        Mode mode = decide(previous, now);
+        if (mode == Mode.NONE) { System.out.println("[preview] Unchanged; skip build"); return; }
+        if (!ready || !Files.isDirectory(site)) mode = Mode.FULL;
+        if (mode == Mode.INCREMENTAL && (!persistent || !Files.isDirectory(db))) mode = Mode.FULL;
+        long start = System.nanoTime();
+        lock.writeLock().lock();
+        try {
+            System.out.println("[preview] " + mode);
+            if (mode == Mode.ASSETS) {
+                for (String name : changes(previous, now)) {
+                    Path out = site.resolve(name.substring("assets/".length()));
+                    Files.createDirectories(out.getParent());
+                    byte[] bytes = Files.readAllBytes(source.resolve(name));
+                    if (!hash(bytes).equals(now.get(name).hash)) throw new IOException("Asset changed during build: " + name);
+                    Files.write(out, bytes);
+                }
+                verify(now);
+            } else {
+                try {
+                    bake(now, mode == Mode.FULL, persistent);
+                } catch (Exception first) {
+                    System.err.println("[preview] Bake failed: " + first + "; retry full build");
+                    if (persistent && mode == Mode.INCREMENTAL) {
+                        try { bake(now, true, true); }
+                        catch (Exception second) {
+                            System.err.println("[preview] Persistent full build failed: " + second + "; use memory mode");
+                            persistent = false; bake(now, true, false);
+                        }
+                    } else if (persistent) {
+                        persistent = false; bake(now, true, false);
+                    } else { throw first; }
+                }
+            }
+            previous = now;
+            ready = true;
+            System.out.printf(Locale.ROOT, "[preview] Ready (%.2fs)%n", (System.nanoTime() - start)/1e9);
+        } catch (Exception error) {
+            ready = false; previous = null;
+            System.err.println("[preview] Build failed; fix the source and Save again: " + error);
+            error.printStackTrace();
+        } finally { lock.writeLock().unlock(); }
+    }
+
+    private void bake(Map<String, Entry> now, boolean full, boolean useDisk) throws Exception {
+        if (full) { deleteTree(site); deleteTree(db); }
+        deleteTree(stage);
+        Files.createDirectories(stage);
+        // Copy only source files. Check content against the snapshot to avoid marking
+        // a change that occurred mid-build as already rendered.
+        for (var item : now.entrySet()) {
+            Path dest = stage.resolve(item.getKey());
+            byte[] bytes = Files.readAllBytes(source.resolve(item.getKey()));
+            if (!hash(bytes).equals(item.getValue().hash)) throw new IOException("Source changed while staging: " + item.getKey());
+            Files.createDirectories(dest.getParent());
+            Files.write(dest, bytes);
+        }
+        StringBuilder revisionInput = new StringBuilder();
+        now.forEach((name, entry) -> { if (name.startsWith("content/")) revisionInput.append(name).append(':').append(entry.hash).append('\n'); });
+        String revision = hash(revisionInput.toString().getBytes(StandardCharsets.UTF_8));
+        for (String name : AGGREGATES) {
+            Path p = stage.resolve(name);
+            String data = Files.readString(p);
+            var m = DELIMITER.matcher(data);
+            if (!m.find()) throw new IOException("Missing metadata delimiter: " + name);
+            Files.writeString(p, data.substring(0, m.start()) + "localContentRevision=" + revision + "\n" + data.substring(m.start()));
+        }
+        var config = new JBakeConfigurationFactory().createDefaultJbakeConfiguration(stage.toFile(), site.toFile(), false);
+        config.setDatabaseStore(useDisk ? "plocal" : "memory");
+        config.setDatabasePath(db.getFileName().toString());
+        DBUtil.closeDataStore();
+        try {
+            Oven oven = new Oven(config);
+            oven.bake();
+            if (!oven.getErrors().isEmpty()) throw new IOException("JBake reported errors: " + oven.getErrors());
+        } finally { DBUtil.closeDataStore(); }
+        verify(now);
+    }
+
+    private void verify(Map<String, Entry> now) throws IOException {
+        for (String name : REQUIRED) {
+            Path p = site.resolve(name);
+            if (!Files.isRegularFile(p) || Files.size(p) == 0) throw new IOException("Missing preview page: " + name);
+        }
+        String search = Files.readString(site.resolve("search.json"));
+        for (var item : now.entrySet()) {
+            String name = item.getKey();
+            if (!article(name) || !ordinary(name, item.getValue())) continue;
+            String uri = name.substring("content/".length(), name.length() - 3) + ".html";
+            if (!Files.isRegularFile(site.resolve(uri)) || !(search.contains("\"" + uri + "\"") || search.contains("\"/" + uri + "\""))) throw new IOException("Missing article in site/search: " + uri);
+        }
+    }
+
+    static void deleteTree(Path root) throws IOException {
+        if (!Files.exists(root)) return;
+        try (Stream<Path> paths = Files.walk(root)) {
+            for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);
+        }
+    }
+
+    private void serve(HttpExchange exchange) throws IOException {
+        lock.readLock().lock();
+        try (exchange) {
+            String method = exchange.getRequestMethod();
+            if (!method.equals("GET") && !method.equals("HEAD")) { exchange.sendResponseHeaders(405, -1); return; }
+            if (!ready) { sendText(exchange, 503, "Preview build not ready. Check STS Console."); return; }
+            String path = exchange.getRequestURI().getPath();
+            Path file = site.resolve(path.replaceFirst("^/+", "")).normalize();
+            if (!file.startsWith(site)) { exchange.sendResponseHeaders(403, -1); return; }
+            if (Files.isDirectory(file)) {
+                if (!path.endsWith("/")) {
+                    String query = exchange.getRequestURI().getRawQuery();
+                    exchange.getResponseHeaders().set("Location", exchange.getRequestURI().getRawPath() + "/" + (query == null ? "" : "?" + query));
+                    exchange.sendResponseHeaders(301, -1); return;
+                }
+                file = file.resolve("index.html");
+            }
+            if (!Files.isRegularFile(file)) { sendText(exchange, 404, "Not found"); return; }
+            String contentType = switch (file.getFileName().toString().replaceFirst("^.*\\.", "").toLowerCase(Locale.ROOT)) {
+                case "html" -> "text/html; charset=UTF-8"; case "css" -> "text/css; charset=UTF-8";
+                case "js", "mjs" -> "text/javascript; charset=UTF-8"; case "json" -> "application/json; charset=UTF-8";
+                case "xml" -> "application/xml; charset=UTF-8"; case "txt" -> "text/plain; charset=UTF-8";
+                case "svg" -> "image/svg+xml"; case "webp" -> "image/webp"; case "avif" -> "image/avif";
+                case "woff2" -> "font/woff2"; case "woff" -> "font/woff";
+                default -> Objects.requireNonNullElse(Files.probeContentType(file), "application/octet-stream");
+            };
+            exchange.getResponseHeaders().set("Content-Type", contentType);
+            exchange.getResponseHeaders().set("Cache-Control", "no-store");
+            long length = Files.size(file);
+            if (method.equals("HEAD")) { exchange.getResponseHeaders().set("Content-Length", Long.toString(length)); exchange.sendResponseHeaders(200, -1); }
+            else { exchange.sendResponseHeaders(200, length == 0 ? -1 : length); if (length > 0) Files.copy(file, exchange.getResponseBody()); }
+        } finally { lock.readLock().unlock(); }
+    }
+    static void sendText(HttpExchange e, int status, String message) throws IOException {
+        byte[] body = message.getBytes(StandardCharsets.UTF_8);
+        e.getResponseHeaders().set("Content-Type", "text/plain; charset=UTF-8");
+        e.getResponseHeaders().set("Cache-Control", "no-store");
+        boolean head = e.getRequestMethod().equals("HEAD");
+        e.sendResponseHeaders(status, head ? -1 : body.length);
+        if (!head) e.getResponseBody().write(body);
+    }
+    static void check(boolean value) { if (!value) throw new AssertionError("Decision test failed"); }
+    static void selfTest() {
+        String name = "content/news/test.md";
+        var m = metadata("type=news\nstatus=published\ndate=2026-12-05\ntags=AI\n~~~~~~\nbody");
+        var a = new Entry("1", m);
+        var old = Map.of(name, a);
+        check(decide(null, old) == Mode.FULL);
+        check(decide(old, old) == Mode.NONE);
+        check(decide(old, Map.of(name, new Entry("2", m))) == Mode.INCREMENTAL);
+        check(decide(old, Map.of(name, a, "assets/css/site.css", new Entry("3", null))) == Mode.ASSETS);
+        var changed = new TreeMap<>(m); changed.put("tags", "Java");
+        check(decide(old, Map.of(name, new Entry("2", changed))) == Mode.FULL);
+        check(decide(old, Map.of()) == Mode.FULL);
+        check(decide(old, Map.of(name, a, "templates/post.ftl", new Entry("4", null))) == Mode.FULL);
+        check(decide(old, Map.of(name, a, "content/news/new.md", new Entry("5", m))) == Mode.INCREMENTAL);
+        System.out.println("LocalPreview decision tests passed (8 cases)");
+    }
+}

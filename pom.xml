@@ -77,5 +77,38 @@
                 </plugins>
             </build>
         </profile>
+        <!-- Opt-in local preview. Normal builds and CI do not activate it. -->
+        <profile>
+            <id>local-preview</id>
+            <dependencies>
+                <dependency>
+                    <groupId>org.jbake</groupId>
+                    <artifactId>jbake-maven-plugin</artifactId>
+                    <version>${jbake.version}</version>
+                </dependency>
+            </dependencies>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.codehaus.mojo</groupId>
+                        <artifactId>exec-maven-plugin</artifactId>
+                        <version>3.5.1</version>
+                        <configuration>
+                            <executable>${java.home}/bin/java</executable>
+                            <workingDirectory>${project.build.directory}</workingDirectory>
+                            <classpathScope>runtime</classpathScope>
+                            <arguments>
+                                <argument>--add-modules</argument>
+                                <argument>jdk.httpserver</argument>
+                                <argument>--class-path</argument>
+                                <classpath/>
+                                <argument>${project.basedir}/tools/local-preview/LocalPreview.java</argument>
+                                <argument>${project.basedir}</argument>
+                            </arguments>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
     </profiles>
 </project>
