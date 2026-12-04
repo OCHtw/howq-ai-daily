@@ -85,7 +85,7 @@ public class LocalPreview {
         var executor = Executors.newFixedThreadPool(4);
         server.setExecutor(executor);
         server.start();
-        System.out.println("[preview] Local Preview v3 | http://localhost:8820/ (stop with STS Terminate)");
+        System.out.println("[preview] Local Preview v4 | http://localhost:8820/ (stop with STS Terminate)");
         try {
             // First run is always full: avoid a stale on-disk preview after restart.
             Map<String, Stamp> observed = stamps();
@@ -118,27 +118,52 @@ public class LocalPreview {
         }
     }
 
+    // These are local working folders, not publishable JBake input. Match the
+    // two draft directories in the project's .gitignore, including descendants.
+    static boolean draftDirectory(Path relative) {
+        return relative.startsWith(Path.of("content", "news", "draft"))
+            || relative.startsWith(Path.of("content", "posts", "draft"));
+    }
+
+    // Use the same filtered inventory for polling and snapshot/staging. Prune
+    // draft subtrees completely so even a rename or a large draft has no cost.
+    private List<Path> trackedFiles() throws IOException {
+        List<Path> files = new ArrayList<>();
+        Files.walkFileTree(source, new SimpleFileVisitor<Path>() {
+            @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
+                return draftDirectory(source.relativize(dir))
+                    ? FileVisitResult.SKIP_SUBTREE : FileVisitResult.CONTINUE;
+            }
+            @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                if (Files.isRegularFile(file) && !ignored(file)
+                    && !draftDirectory(source.relativize(file))) files.add(file);
+                return FileVisitResult.CONTINUE;
+            }
+            @Override public FileVisitResult visitFileFailed(Path file, IOException error) throws IOException {
+                if (error instanceof NoSuchFileException) return FileVisitResult.CONTINUE;
+                throw error;
+            }
+        });
+        return files;
+    }
+
     private Map<String, Stamp> stamps() throws IOException {
         Map<String, Stamp> result = new TreeMap<>();
-        try (Stream<Path> stream = Files.walk(source)) {
-            for (Path p : stream.filter(Files::isRegularFile).filter(p -> !ignored(p)).toList()) {
-                try {
-                    BasicFileAttributes a = Files.readAttributes(p, BasicFileAttributes.class);
-                    result.put(relative(source, p), new Stamp(a.size(), a.lastModifiedTime()));
-                } catch (NoSuchFileException ignored) { /* atomic editor save */ }
-            }
+        for (Path p : trackedFiles()) {
+            try {
+                BasicFileAttributes a = Files.readAttributes(p, BasicFileAttributes.class);
+                result.put(relative(source, p), new Stamp(a.size(), a.lastModifiedTime()));
+            } catch (NoSuchFileException ignored) { /* atomic editor save */ }
         }
         return result;
     }
 
     private Map<String, Entry> snapshot() throws IOException {
         Map<String, Entry> result = new TreeMap<>();
-        try (Stream<Path> stream = Files.walk(source)) {
-            for (Path p : stream.filter(Files::isRegularFile).filter(p -> !ignored(p)).toList()) {
-                String name = relative(source, p);
-                byte[] bytes = Files.readAllBytes(p);
-                result.put(name, new Entry(hash(bytes), article(name) ? metadata(new String(bytes, StandardCharsets.UTF_8)) : null));
-            }
+        for (Path p : trackedFiles()) {
+            String name = relative(source, p);
+            byte[] bytes = Files.readAllBytes(p);
+            result.put(name, new Entry(hash(bytes), article(name) ? metadata(new String(bytes, StandardCharsets.UTF_8)) : null));
         }
         return result;
     }
@@ -567,7 +592,7 @@ public class LocalPreview {
         if (!head) e.getResponseBody().write(body);
     }
     static void check(boolean value) { if (!value) throw new AssertionError("Decision test failed"); }
-    static void selfTest() {
+    static void selfTest() throws IOException {
         String name = "content/news/test.md";
         var m = metadata("type=news\nstatus=published\ndate=2026-12-05\ntags=AI\n~~~~~~\nbody");
         var a = new Entry("1", m);
@@ -591,6 +616,40 @@ public class LocalPreview {
         check(plan(old, Map.of()).reason().contains("removed/renamed"));
         check(plan(old, old).reason().contains("unchanged"));
         check(ignored(Path.of("foo/.DS_Store")) && !ignored(Path.of("foo/article.md")));
-        System.out.println("LocalPreview decision/expected-render/diagnostic tests passed (17 cases)");
+        // Real temporary file-system test: watcher inventory and build snapshot
+        // must remain unchanged through draft edits, renames and deletions.
+        Path project = Files.createTempDirectory("howq-draft-test-");
+        try {
+            var preview = new LocalPreview(project, project.resolve("target"));
+            Path news = preview.source.resolve("content/news");
+            Path posts = preview.source.resolve("content/posts");
+            Path nd = news.resolve("draft"), pd = posts.resolve("draft");
+            Files.createDirectories(nd.resolve("nested"));
+            Files.createDirectories(pd);
+            String body = "type=news\nstatus=published\ndate=2026-12-05\ntags=AI\n~~~~~~\nbody";
+            Files.writeString(news.resolve("live.md"), body);
+            var originalStamps = preview.stamps();
+            var original = preview.snapshot();
+            Path draft = nd.resolve("old.md");
+            Files.writeString(draft, body);
+            Files.writeString(pd.resolve("post.md"), body);
+            Files.writeString(nd.resolve("nested/hidden.md"), body);
+            check(preview.stamps().equals(originalStamps) && preview.snapshot().equals(original));
+            Files.writeString(draft, body + " edit");
+            check(preview.stamps().equals(originalStamps) && preview.snapshot().equals(original));
+            Path renamed = Files.move(draft, nd.resolve("new.md"));
+            check(preview.stamps().equals(originalStamps) && preview.snapshot().equals(original));
+            Files.delete(pd.resolve("post.md"));
+            check(preview.stamps().equals(originalStamps) && preview.snapshot().equals(original));
+            check(decide(original, preview.snapshot()) == Mode.NONE);
+            Path published = Files.move(renamed, news.resolve("published.md"));
+            var publishedSnapshot = preview.snapshot();
+            check(decide(original, publishedSnapshot) == Mode.INCREMENTAL);
+            check(expectedRenders(original, publishedSnapshot).contains("article:news/published.html"));
+            Files.move(published, nd.resolve("again.md"));
+            check(decide(publishedSnapshot, preview.snapshot()) == Mode.FULL);
+            check(!draftDirectory(Path.of("content/news/draft-guide.md")) && !draftDirectory(Path.of("assets/draft")));
+        } finally { deleteTree(project); }
+        System.out.println("LocalPreview tests passed (17 existing + 9 draft filesystem checks)");
     }
 }

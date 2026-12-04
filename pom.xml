@@ -45,6 +45,7 @@
                 </configuration>
                 <executions>
                     <execution>
+                        <?m2e ignore?>
                         <id>bake-site</id>
                         <phase>generate-resources</phase>
                         <goals><goal>generate</goal></goals>
