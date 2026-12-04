@@ -21,7 +21,9 @@ STATE = TARGET / "jbake-ci-state"
 DB = STATE / "cache"
 MANIFEST = STATE / "manifest.json"
 SITE = TARGET / "website"
-VERSION = 1
+VERSION = 2
+RUNNER_POM = ROOT / ".github/scripts/jbake-runner-pom.xml"
+EXPECTED = STATE / "expected-renders.txt"
 AGGREGATES = ("content/news/index.md", "content/search.md", "content/llms.md")
 REQUIRED = ("index.html", "news/index.html", "tags/index.html", "search.json", "sitemap.xml", "llms.txt")
 # Metadata changes outside this list may affect URL, status, scheduling,
@@ -74,7 +76,8 @@ def snapshot() -> dict:
             files[name] = entry
     # A changed build recipe may invalidate the content store or output.
     recipe = {p: sha(ROOT / p) for p in (
-        "pom.xml", ".github/workflows/pages.yml", ".github/scripts/jbake_ci.py"
+        "pom.xml", ".github/workflows/pages.yml", ".github/scripts/jbake_ci.py",
+        ".github/scripts/JBakeCiRunner.java", ".github/scripts/jbake-runner-pom.xml"
     )}
     return {"version": VERSION, "recipe": recipe, "files": files}
 
@@ -113,8 +116,12 @@ def decide(old: dict | None, new: dict, force: bool = False) -> tuple[str, str]:
     return "incremental", f"{len(changes)} changed/added source file(s)"
 
 
+def inventory(root: Path) -> dict:
+    return {p.relative_to(root).as_posix(): sha(p) for p in sorted(root.rglob("*")) if p.is_file()}
+
+
 def output_inventory() -> dict:
-    return {p.relative_to(SITE).as_posix(): sha(p) for p in sorted(SITE.rglob("*")) if p.is_file()}
+    return inventory(SITE)
 
 
 def load_cache() -> dict | None:
@@ -125,7 +132,7 @@ def load_cache() -> dict | None:
         if not isinstance(old["files"], dict) or not old["files"]:
             return None
         # The output tree and DB must belong to the same build.
-        if old["outputs"] != output_inventory():
+        if old["outputs"] != output_inventory() or old["database"] != inventory(DB):
             return None
         if any(not (SITE / p).is_file() for p in REQUIRED):
             return None
@@ -179,6 +186,11 @@ def verify(new: dict) -> None:
         raise RuntimeError("Duplicate search index URI")
     sitemap = ET.parse(SITE / "sitemap.xml")
     locs = {unquote(urlsplit(loc.text or "").path).lstrip("/") for loc in sitemap.findall(".//{*}loc")}
+    for loc in locs:
+        if loc.startswith("tags/"):
+            tag_file = SITE / (loc + "index.html" if loc.endswith("/") else loc)
+            if not tag_file.is_file() or not tag_file.stat().st_size:
+                raise RuntimeError(f"Tag sitemap points to missing page: {loc}")
     for uri in by_uri:
         relative = PurePosixPath(uri)
         if relative.is_absolute() or ".." in relative.parts or not (SITE / relative).is_file():
@@ -193,23 +205,70 @@ def verify(new: dict) -> None:
             raise RuntimeError(f"Wrong article type in search index: {uri}")
 
 
-def bake(new: dict, persistent: bool, *, clean: bool) -> None:
+def expected_renders(old: dict, new: dict) -> set[str]:
+    """Only changed articles plus three custom aggregates when content changes."""
+    before, after = old["files"], new["files"]
+    changed = {name for name, entry in after.items() if before.get(name) != entry}
+    result = {"article:" + name.removeprefix("content/").removesuffix(".md") + ".html"
+              for name in changed if is_article(name)}
+    if any(name.startswith("content/") for name in changed):
+        result.update({"aggregate:newsindex", "aggregate:search", "aggregate:llms"})
+    return result
+
+
+def bake(new: dict, old: dict | None, persistent: bool, *, clean: bool) -> dict | None:
     if clean:
         clear_cache()
     stage_source(new, persistent)
-    # Only the Maven lifecycle phase which actually runs JBake is needed.
-    # The Java NewsImporter is a separate local tool, not a site dependency.
-    cmd = ["mvn", "-B", "-f", str(ROOT / "pom.xml"),
-           f"-Djbake.source={STAGE}", "generate-resources"]
+    if persistent:
+        mode = "full" if clean else "incremental"
+        if not clean and old is None:
+            raise RuntimeError("Incremental build requires a validated previous manifest")
+        expected = expected_renders(old, new) if not clean else set()
+        EXPECTED.write_text("".join(key + "\n" for key in sorted(expected)), encoding="utf-8")
+        # Standalone Java process: the dependency classloader lives until JVM exit.
+        # No modification of the project pom, source or local-preview profile.
+        cmd = ["mvn", "-B", "-f", str(RUNNER_POM),
+               f"-Dci.state={STATE}", f"-Dci.source={STAGE}", f"-Dci.output={SITE}",
+               f"-Dci.mode={mode}", f"-Dci.expected={EXPECTED}", "exec:exec"]
+    else:
+        # Last-resort clean legacy build. Never save it as an incremental cache.
+        cmd = ["mvn", "-B", "-f", str(ROOT / "pom.xml"),
+               f"-Djbake.source={STAGE}", "generate-resources"]
     started = time.monotonic()
-    # OrientDB uses db.path as both its relative storage directory and
-    # its database name; use a simple name and isolate the working directory.
-    subprocess.run(cmd, cwd=STATE, check=True)
+    counts = None
+    background_error = False
+    # Stream output to Actions while extracting explicit renderer counters.
+    with subprocess.Popen(cmd, cwd=STATE, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                          errors="replace", bufsize=1) as process:
+        assert process.stdout is not None
+        for line in process.stdout:
+            print(line, end="", flush=True)
+            if "Exception in thread" in line or "NoClassDefFoundError:" in line:
+                background_error = True
+            match = re.search(r"CI_RENDER_COUNTS articles=(\d+) other=(\d+) tags=(\d+) tag_index=(\d+)", line)
+            if match:
+                counts = dict(zip(("articles", "other", "tags", "tag_index"), map(int, match.groups())))
+        if (code := process.wait()) != 0:
+            raise subprocess.CalledProcessError(code, cmd)
+    if persistent and background_error:
+        raise RuntimeError("Java background/shutdown exception; refusing to save database cache")
+    if persistent and counts is None:
+        raise RuntimeError("Missing renderer counters; refusing to claim incremental success")
+    if persistent and not clean:
+        if counts["articles"] != sum(key.startswith("article:") for key in expected):
+            raise RuntimeError("Article render count differs from the expected changes")
+        if counts["other"] != sum(key.startswith("aggregate:") for key in expected):
+            raise RuntimeError("Aggregate render count differs from expected changes")
+        if counts["tag_index"] != 1:
+            raise RuntimeError("Tag index was not refreshed")
     verify(new)
     print(f"Verified complete website in {time.monotonic() - started:.1f}s", flush=True)
+    return counts
 
 
-def report(mode: str, reason: str, cacheable: bool) -> None:
+def report(mode: str, reason: str, cacheable: bool, counts: dict | None) -> None:
     print(f"JBake result: {mode}; {reason}; cacheable={cacheable}", flush=True)
     if output := os.getenv("GITHUB_OUTPUT"):
         with open(output, "a", encoding="utf-8") as f:
@@ -217,6 +276,10 @@ def report(mode: str, reason: str, cacheable: bool) -> None:
     if summary := os.getenv("GITHUB_STEP_SUMMARY"):
         with open(summary, "a", encoding="utf-8") as f:
             f.write(f"### JBake build: {mode}\n\n{reason}\n\nCache saved: {'eligible' if cacheable else 'no'}\n")
+            if counts is not None:
+                f.write("\n| Actual renders | Count |\n|---|---:|\n")
+                for key, count in counts.items():
+                    f.write(f"| {key} | {count} |\n")
 
 
 def main() -> None:
@@ -231,16 +294,17 @@ def main() -> None:
     attempts.append(("full-memory-fallback", False, True))
     for chosen, persistent, clean in attempts:
         try:
-            bake(new, persistent, clean=clean)
+            counts = bake(new, old, persistent, clean=clean)
             cacheable = persistent and DB.is_dir() and any(p.is_file() for p in DB.rglob("*"))
             if cacheable:
                 new["outputs"] = output_inventory()
+                new["database"] = inventory(DB)
                 tmp = MANIFEST.with_suffix(".tmp")
                 tmp.write_text(json.dumps(new, ensure_ascii=False, sort_keys=True), encoding="utf-8")
                 tmp.replace(MANIFEST)
             elif MANIFEST.exists():
                 MANIFEST.unlink()
-            report(chosen, reason, cacheable)
+            report(chosen, reason, cacheable, counts)
             return
         except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError, ET.ParseError) as error:
             print(f"::warning::JBake {chosen} failed: {error}", flush=True)

@@ -35,6 +35,9 @@ jobs:
           distribution: temurin
           java-version: '25'
           cache: maven
+          cache-dependency-path: |
+            pom.xml
+            .github/scripts/jbake-runner-pom.xml
 
       - name: Restore JBake site and content store
         if: ${{ github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && inputs.full_build) }}
@@ -43,9 +46,9 @@ jobs:
           path: |
             target/website
             target/jbake-ci-state
-          key: jbake-site-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: jbake-site-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            jbake-site-v1-${{ runner.os }}-${{ runner.arch }}-
+            jbake-site-v2-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Build JBake site
         id: bake
@@ -68,7 +71,7 @@ jobs:
           path: |
             target/website
             target/jbake-ci-state
-          key: jbake-site-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: jbake-site-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   deploy:
     environment:
