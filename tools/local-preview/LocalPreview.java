@@ -1,6 +1,18 @@
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.jbake.app.Oven;
+import org.jbake.app.Asset;
+import org.jbake.app.ContentStore;
+import org.jbake.app.Crawler;
+import org.jbake.app.FileUtil;
+import org.jbake.app.Renderer;
+import org.jbake.app.Utensils;
+import org.jbake.app.configuration.JBakeConfiguration;
+import org.jbake.model.DocumentModel;
+import org.jbake.template.DelegatingTemplateEngine;
+import org.jbake.template.model.TemplateModel;
+import java.io.File;
+import java.nio.charset.Charset;
 import org.jbake.app.DBUtil;
 import org.jbake.app.configuration.JBakeConfigurationFactory;
 
@@ -19,6 +31,7 @@ import java.util.stream.Stream;
 /** Local-only watcher. The existing GitHub Actions workflow is unchanged. */
 public class LocalPreview {
     private static final List<String> AGGREGATES = List.of("content/news/index.md", "content/search.md", "content/llms.md");
+    private static final Set<String> AGGREGATE_TYPES = Set.of("newsindex", "search", "llms");
     private static final List<String> REQUIRED = List.of("index.html", "news/index.html", "tags/index.html", "search.json", "sitemap.xml", "llms.txt");
     private static final Pattern DELIMITER = Pattern.compile("(?m)^~{6,}[ \\t]*\\r?$");
     private static final Pattern ARTICLE = Pattern.compile("content/(posts|news)/[^/]+\\.md");
@@ -68,7 +81,7 @@ public class LocalPreview {
         var executor = Executors.newFixedThreadPool(4);
         server.setExecutor(executor);
         server.start();
-        System.out.println("[preview] http://localhost:8820/ (stop with STS Terminate)");
+        System.out.println("[preview] Local Preview v2 | http://localhost:8820/ (stop with STS Terminate)");
         try {
             // First run is always full: avoid a stale on-disk preview after restart.
             Map<String, Stamp> observed = stamps();
@@ -182,13 +195,32 @@ public class LocalPreview {
         return assetsOnly ? Mode.ASSETS : Mode.INCREMENTAL;
     }
 
+    static Set<String> expectedRenders(Map<String, Entry> old, Map<String, Entry> now) {
+        Set<String> result = new TreeSet<>();
+        for (String name : changes(old, now)) {
+            if (article(name)) {
+                // The current project uses ordinary ASCII filenames. Match the
+                // same URL encoding used by JBake for any other filename.
+                String uri = name.substring("content/".length(), name.length() - 3);
+                int slash = uri.lastIndexOf('/');
+                result.add("article:" + uri.substring(0, slash + 1)
+                    + java.net.URLEncoder.encode(uri.substring(slash + 1), StandardCharsets.UTF_8) + ".html");
+            }
+            if (name.startsWith("content/")) {
+                for (String type : AGGREGATE_TYPES) result.add("aggregate:" + type);
+            }
+        }
+        return result;
+    }
+
     private void rebuild(Map<String, Entry> now) {
         Mode mode = decide(previous, now);
         if (mode == Mode.NONE) { System.out.println("[preview] Unchanged; skip build"); return; }
         if (!ready || !Files.isDirectory(site)) mode = Mode.FULL;
-        if (mode == Mode.INCREMENTAL && (!persistent || !Files.isDirectory(db))) mode = Mode.FULL;
+        if (mode == Mode.INCREMENTAL && (!persistent || !Files.isDirectory(db) || !Files.isDirectory(stage))) mode = Mode.FULL;
         long start = System.nanoTime();
         lock.writeLock().lock();
+        Mode actualMode = mode;
         try {
             System.out.println("[preview] " + mode);
             if (mode == Mode.ASSETS) {
@@ -198,12 +230,17 @@ public class LocalPreview {
                     byte[] bytes = Files.readAllBytes(source.resolve(name));
                     if (!hash(bytes).equals(now.get(name).hash)) throw new IOException("Asset changed during build: " + name);
                     Files.write(out, bytes);
+                    // Keep the stage synchronized with the last successful snapshot.
+                    Path staged = stage.resolve(name);
+                    Files.createDirectories(staged.getParent());
+                    Files.write(staged, bytes);
                 }
                 verify(now);
             } else {
                 try {
                     bake(now, mode == Mode.FULL, persistent);
                 } catch (Exception first) {
+                    actualMode = Mode.FULL;
                     System.err.println("[preview] Bake failed: " + first + "; retry full build");
                     if (persistent && mode == Mode.INCREMENTAL) {
                         try { bake(now, true, true); }
@@ -218,7 +255,7 @@ public class LocalPreview {
             }
             previous = now;
             ready = true;
-            System.out.printf(Locale.ROOT, "[preview] Ready (%.2fs)%n", (System.nanoTime() - start)/1e9);
+            System.out.printf(Locale.ROOT, "[preview] Ready mode=%s (%.2fs)%n", actualMode, (System.nanoTime() - start)/1e9);
         } catch (Exception error) {
             ready = false; previous = null;
             System.err.println("[preview] Build failed; fix the source and Save again: " + error);
@@ -227,13 +264,25 @@ public class LocalPreview {
     }
 
     private void bake(Map<String, Entry> now, boolean full, boolean useDisk) throws Exception {
-        if (full) { deleteTree(site); deleteTree(db); }
-        deleteTree(stage);
+        if (full) { deleteTree(site); deleteTree(db); deleteTree(stage); }
         Files.createDirectories(stage);
+        if (!full && (!useDisk || previous == null)) throw new IOException("No verified persistent snapshot");
+        Set<String> expected = full ? Set.of() : expectedRenders(previous, now);
         // Copy only source files. Check content against the snapshot to avoid marking
         // a change that occurred mid-build as already rendered.
         for (var item : now.entrySet()) {
             Path dest = stage.resolve(item.getKey());
+            // Retain staged files on incremental saves. Aggregates are regenerated
+            // below from the original source, never from their prior injected metadata.
+            if (!full && !AGGREGATES.contains(item.getKey())
+                && Objects.equals(previous.get(item.getKey()), item.getValue())
+                && Files.isRegularFile(dest)) {
+                // Validate the staged template bytes before bypassing JBake's
+                // order-dependent template SHA-1. All other unchanged files
+                // are private to this process and checked by the render guard.
+                if (!item.getKey().startsWith("templates/")
+                    || hash(Files.readAllBytes(dest)).equals(item.getValue().hash)) continue;
+            }
             byte[] bytes = Files.readAllBytes(source.resolve(item.getKey()));
             if (!hash(bytes).equals(item.getValue().hash)) throw new IOException("Source changed while staging: " + item.getKey());
             Files.createDirectories(dest.getParent());
@@ -254,11 +303,130 @@ public class LocalPreview {
         config.setDatabasePath(db.getFileName().toString());
         DBUtil.closeDataStore();
         try {
-            Oven oven = new Oven(config);
+            var store = new VerifiedStore(config, !full && useDisk);
+            var engine = new DelegatingTemplateEngine(store, config);
+            var renderer = new SelectiveRenderer(store, config, !full && useDisk, expected, engine);
+            Utensils utensils = new Utensils();
+            utensils.setConfiguration(config);
+            utensils.setContentStore(store);
+            utensils.setCrawler(new Crawler(store, config));
+            utensils.setRenderer(renderer);
+            utensils.setAsset(new Asset(config));
+            Oven oven = new Oven(utensils);
             oven.bake();
             if (!oven.getErrors().isEmpty()) throw new IOException("JBake reported errors: " + oven.getErrors());
+            renderer.verify();
         } finally { DBUtil.closeDataStore(); }
         verify(now);
+    }
+
+    static final class VerifiedStore extends ContentStore {
+        final boolean incremental;
+        VerifiedStore(JBakeConfiguration config, boolean incremental) {
+            super(config.getDatabaseStore(), config.getDatabasePath());
+            this.incremental = incremental;
+        }
+        @Override public void updateAndClearCacheIfNeeded(boolean clear, File templates) {
+            if (!incremental || clear) super.updateAndClearCacheIfNeeded(clear, templates);
+            else System.out.println("[preview] Template SHA-256 verified; retain documents");
+        }
+    }
+
+    static final class SelectiveRenderer extends Renderer {
+        final ContentStore store;
+        final JBakeConfiguration config;
+        final DelegatingTemplateEngine engine;
+        final boolean incremental;
+        final Set<String> expected;
+        final Set<String> actual = new TreeSet<>();
+        final Set<String> affectedTags = new TreeSet<>();
+        int articles, otherDocuments, tagPages, tagIndex;
+
+        SelectiveRenderer(ContentStore store, JBakeConfiguration config, boolean incremental,
+                          Set<String> expected, DelegatingTemplateEngine engine) {
+            super(store, config, engine);
+            this.store = store; this.config = config; this.incremental = incremental;
+            this.expected = expected; this.engine = engine;
+        }
+        static boolean article(DocumentModel doc) {
+            return "post".equals(doc.getType()) || "news".equals(doc.getType());
+        }
+        static String key(DocumentModel doc) {
+            if (article(doc)) return "article:" + doc.getSourceuri();
+            if (AGGREGATE_TYPES.contains(doc.getType())) return "aggregate:" + doc.getType();
+            return "other:" + doc.getSourceuri();
+        }
+        @Override public void render(DocumentModel doc) throws Exception {
+            String key = key(doc);
+            if (incremental && !expected.contains(key))
+                throw new IllegalStateException("Unexpected document render (invalid content cache): " + key);
+            super.render(doc);
+            if (!actual.add(key)) throw new IllegalStateException("Duplicate render: " + key);
+            if (article(doc)) {
+                articles++;
+                affectedTags.addAll(Arrays.asList(doc.getTags()));
+            } else otherDocuments++;
+        }
+        @Override public int renderTags(String tagPath) throws Exception {
+            Set<String> all = new TreeSet<>(store.getAllTags());
+            if (!incremental) {
+                int count = super.renderTags(tagPath);
+                tagIndex = config.getRenderTagsIndex() ? 1 : 0;
+                tagPages = count - tagIndex;
+                return count;
+            }
+            // The real database tag names are already normalized by JBake.
+            // The template model still sees ALL tags, not a filtered ContentStore.
+            if (!all.containsAll(affectedTags))
+                throw new IllegalStateException("Affected tag missing from published tag inventory");
+            for (String tag : affectedTags) {
+                renderTag(tagPath, tag, false);
+                tagPages++;
+            }
+            if (config.getRenderTagsIndex()) {
+                renderTag(tagPath, "index", true);
+                tagIndex = 1;
+            }
+            // Check the retained tag pages as well as newly rendered ones.
+            for (String tag : all) {
+                Path file = tagFile(tagPath, tag);
+                if (!Files.isRegularFile(file) || Files.size(file) == 0)
+                    throw new IllegalStateException("Missing tag page: " + tag);
+            }
+            return tagPages + tagIndex;
+        }
+        Path tagFile(String tagPath, String name) {
+            Path root = config.getDestinationFolder().toPath().toAbsolutePath().normalize();
+            Path path = root.resolve(tagPath).resolve(name + config.getOutputExtension()).normalize();
+            if (!path.startsWith(root.resolve(tagPath).normalize()))
+                throw new IllegalStateException("Invalid tag path: " + name);
+            return path;
+        }
+        void renderTag(String tagPath, String tag, boolean index) throws Exception {
+            // Equivalent to Renderer.renderTags() in JBake 2.7.0, except for
+            // selecting which tag pages to write. Always use the same templates.
+            Path path = tagFile(tagPath, tag);
+            DocumentModel content = new DocumentModel();
+            content.setType(index ? "tags" : "tag");
+            content.setRootPath(FileUtil.getUriPathToDestinationRoot(config, path.toFile()));
+            TemplateModel model = new TemplateModel();
+            model.setRenderer(engine);
+            model.setContent(content);
+            if (!index) model.setTag(tag);
+            Files.createDirectories(path.getParent());
+            try (var writer = Files.newBufferedWriter(path, Charset.forName(config.getRenderEncoding()))) {
+                engine.renderDocument(model, config.getTemplateByDocType(index ? "tagsindex" : "tag"), writer);
+            }
+            System.out.println("[preview] Rendered tag: " + (index ? "[index]" : tag));
+        }
+        void verify() {
+            if (incremental && !actual.equals(expected)) {
+                Set<String> missing = new TreeSet<>(expected); missing.removeAll(actual);
+                throw new IllegalStateException("Missing expected document renders: " + missing);
+            }
+            System.out.printf("[preview] RENDER_COUNTS articles=%d other=%d tags=%d tag_index=%d%n",
+                    articles, otherDocuments, tagPages, tagIndex);
+        }
     }
 
     private void verify(Map<String, Entry> now) throws IOException {
@@ -270,7 +438,9 @@ public class LocalPreview {
         for (var item : now.entrySet()) {
             String name = item.getKey();
             if (!article(name) || !ordinary(name, item.getValue())) continue;
-            String uri = name.substring("content/".length(), name.length() - 3) + ".html";
+            String raw = name.substring("content/".length(), name.length() - 3);
+            int slash = raw.lastIndexOf('/');
+            String uri = raw.substring(0, slash + 1) + java.net.URLEncoder.encode(raw.substring(slash + 1), StandardCharsets.UTF_8) + ".html";
             if (!Files.isRegularFile(site.resolve(uri)) || !(search.contains("\"" + uri + "\"") || search.contains("\"/" + uri + "\""))) throw new IOException("Missing article in site/search: " + uri);
         }
     }
@@ -338,6 +508,12 @@ public class LocalPreview {
         check(decide(old, Map.of()) == Mode.FULL);
         check(decide(old, Map.of(name, a, "templates/post.ftl", new Entry("4", null))) == Mode.FULL);
         check(decide(old, Map.of(name, a, "content/news/new.md", new Entry("5", m))) == Mode.INCREMENTAL);
-        System.out.println("LocalPreview decision tests passed (8 cases)");
+        var expected = Set.of("article:news/test.html", "aggregate:newsindex", "aggregate:search", "aggregate:llms");
+        check(expectedRenders(old, Map.of(name, new Entry("2", m))).equals(expected));
+        check(expectedRenders(old, old).isEmpty());
+        check(expectedRenders(old, Map.of(name, a, "assets/css/site.css", new Entry("3", null))).isEmpty());
+        check(expectedRenders(old, Map.of(name, a, "content/news/new.md", new Entry("5", m))).contains("article:news/new.html"));
+        check(expectedRenders(old, Map.of(name, a, "content/news/中文.md", new Entry("6", m))).contains("article:news/%E4%B8%AD%E6%96%87.html"));
+        System.out.println("LocalPreview decision/expected-render tests passed (13 cases)");
     }
 }
