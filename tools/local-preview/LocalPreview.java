@@ -13,7 +13,6 @@ import org.jbake.template.DelegatingTemplateEngine;
 import org.jbake.template.model.TemplateModel;
 import java.io.File;
 import java.nio.charset.Charset;
-import org.jbake.app.DBUtil;
 import org.jbake.app.configuration.JBakeConfigurationFactory;
 
 import java.io.IOException;
@@ -36,7 +35,7 @@ public class LocalPreview {
     private static final Pattern DELIMITER = Pattern.compile("(?m)^~{6,}[ \\t]*\\r?$");
     private static final Pattern ARTICLE = Pattern.compile("content/(posts|news)/[^/]+\\.md");
     private static final Set<String> SAFE = Set.of("title", "summary", "preview", "dateModified", "source_date", "source_name", "source_url", "image", "cover", "category");
-    private final Path source, workspace, stage, site, db;
+    private final Path source, workspace, stage, site, db, launcher;
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
     private volatile boolean ready;
     private boolean persistent = true;
@@ -48,6 +47,7 @@ public class LocalPreview {
 
     LocalPreview(Path project, Path workingDir) {
         source = project.resolve("src/main/jbake");
+        launcher = project.resolve("tools/local-preview/LocalPreview.java");
         workspace = workingDir.resolve("howq-local-preview");
         stage = workspace.resolve("source");
         site = workspace.resolve("website");
@@ -56,6 +56,10 @@ public class LocalPreview {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args.length > 0 && args[0].equals("--bake-worker")) {
+            try { worker(args); } catch (Throwable e) { e.printStackTrace(); System.err.println("[worker] ERROR " + diagnostic(e)); System.exit(1); }
+            return;
+        }
         if (args.length == 1 && args[0].equals("--self-test")) { selfTest(); return; }
         if (args.length != 1) throw new IllegalArgumentException("Expected project base directory");
         Path project = Path.of(args[0]).toAbsolutePath().normalize();
@@ -81,7 +85,7 @@ public class LocalPreview {
         var executor = Executors.newFixedThreadPool(4);
         server.setExecutor(executor);
         server.start();
-        System.out.println("[preview] Local Preview v2 | http://localhost:8820/ (stop with STS Terminate)");
+        System.out.println("[preview] Local Preview v3 | http://localhost:8820/ (stop with STS Terminate)");
         try {
             // First run is always full: avoid a stale on-disk preview after restart.
             Map<String, Stamp> observed = stamps();
@@ -117,7 +121,7 @@ public class LocalPreview {
     private Map<String, Stamp> stamps() throws IOException {
         Map<String, Stamp> result = new TreeMap<>();
         try (Stream<Path> stream = Files.walk(source)) {
-            for (Path p : stream.filter(Files::isRegularFile).toList()) {
+            for (Path p : stream.filter(Files::isRegularFile).filter(p -> !ignored(p)).toList()) {
                 try {
                     BasicFileAttributes a = Files.readAttributes(p, BasicFileAttributes.class);
                     result.put(relative(source, p), new Stamp(a.size(), a.lastModifiedTime()));
@@ -130,7 +134,7 @@ public class LocalPreview {
     private Map<String, Entry> snapshot() throws IOException {
         Map<String, Entry> result = new TreeMap<>();
         try (Stream<Path> stream = Files.walk(source)) {
-            for (Path p : stream.filter(Files::isRegularFile).toList()) {
+            for (Path p : stream.filter(Files::isRegularFile).filter(p -> !ignored(p)).toList()) {
                 String name = relative(source, p);
                 byte[] bytes = Files.readAllBytes(p);
                 result.put(name, new Entry(hash(bytes), article(name) ? metadata(new String(bytes, StandardCharsets.UTF_8)) : null));
@@ -139,6 +143,9 @@ public class LocalPreview {
         return result;
     }
 
+    static boolean ignored(Path p) {
+        return Set.of(".DS_Store", "Thumbs.db", "desktop.ini").contains(p.getFileName().toString());
+    }
     static String relative(Path base, Path p) { return base.relativize(p).toString().replace('\\', '/'); }
     static String hash(byte[] data) {
         try { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data)); }
@@ -176,23 +183,29 @@ public class LocalPreview {
         result.removeIf(k -> Objects.equals(old.get(k), now.get(k)));
         return result;
     }
-    static Mode decide(Map<String, Entry> old, Map<String, Entry> now) {
-        if (old == null || !now.keySet().containsAll(old.keySet())) return Mode.FULL;
+    record Plan(Mode mode, String reason) {}
+    static Mode decide(Map<String, Entry> old, Map<String, Entry> now) { return plan(old, now).mode(); }
+    static Plan plan(Map<String, Entry> old, Map<String, Entry> now) {
+        if (old == null) return new Plan(Mode.FULL, "first build or no valid previous snapshot");
+        Set<String> removed = new TreeSet<>(old.keySet()); removed.removeAll(now.keySet());
+        if (!removed.isEmpty()) return new Plan(Mode.FULL, "removed/renamed: " + removed);
         Set<String> changed = changes(old, now);
-        if (changed.isEmpty()) return Mode.NONE;
+        if (changed.isEmpty()) return new Plan(Mode.NONE, "file contents unchanged");
         boolean assetsOnly = true;
         for (String name : changed) {
             if (simpleAsset(name)) continue;
             assetsOnly = false;
-            if (!article(name) || !ordinary(name, now.get(name))) return Mode.FULL;
+            if (!article(name)) return new Plan(Mode.FULL, "structural file: " + name);
+            if (!ordinary(name, now.get(name))) return new Plan(Mode.FULL, "unsupported article metadata: " + name);
             if (old.containsKey(name)) {
-                if (!ordinary(name, old.get(name))) return Mode.FULL;
+                if (!ordinary(name, old.get(name))) return new Plan(Mode.FULL, "previous article metadata unsupported: " + name);
                 var a = old.get(name).metadata; var b = now.get(name).metadata;
-                Set<String> keys = new HashSet<>(a.keySet()); keys.addAll(b.keySet());
-                for (String k : keys) if (!Objects.equals(a.get(k), b.get(k)) && !safeMetadata(k)) return Mode.FULL;
+                Set<String> keys = new TreeSet<>(a.keySet()); keys.addAll(b.keySet());
+                for (String k : keys) if (!Objects.equals(a.get(k), b.get(k)) && !safeMetadata(k))
+                    return new Plan(Mode.FULL, "structural metadata changed: " + name + " [" + k + "]");
             }
         }
-        return assetsOnly ? Mode.ASSETS : Mode.INCREMENTAL;
+        return new Plan(assetsOnly ? Mode.ASSETS : Mode.INCREMENTAL, assetsOnly ? "only static assets changed" : "ordinary article content changed");
     }
 
     static Set<String> expectedRenders(Map<String, Entry> old, Map<String, Entry> now) {
@@ -214,56 +227,86 @@ public class LocalPreview {
     }
 
     private void rebuild(Map<String, Entry> now) {
-        Mode mode = decide(previous, now);
-        if (mode == Mode.NONE) { System.out.println("[preview] Unchanged; skip build"); return; }
-        if (!ready || !Files.isDirectory(site)) mode = Mode.FULL;
-        if (mode == Mode.INCREMENTAL && (!persistent || !Files.isDirectory(db) || !Files.isDirectory(stage))) mode = Mode.FULL;
+        Plan plan = plan(previous, now);
+        Mode mode = plan.mode();
+        String reason = plan.reason();
+        if (mode != Mode.NONE && (!ready || !Files.isDirectory(site))) {
+            mode = Mode.FULL; reason += "; preview not ready or output missing";
+        }
+        if (mode == Mode.INCREMENTAL && (!persistent || !Files.isDirectory(db) || !Files.isDirectory(stage))) {
+            mode = Mode.FULL; reason += "; persistent cache or staged source unavailable (retry disk)";
+        }
+        var changed = previous == null ? Set.<String>of() : changes(previous, now);
+        var removed = previous == null ? new TreeSet<String>() : new TreeSet<>(previous.keySet()); removed.removeAll(now.keySet());
         long start = System.nanoTime();
         lock.writeLock().lock();
         Mode actualMode = mode;
+        String counts = "articles=0 other=0 tags=0 tag_index=0";
+        List<String> attempts = new ArrayList<>();
+        boolean success = false;
         try {
-            System.out.println("[preview] " + mode);
+            if (mode == Mode.NONE) { success = true; return; }
+            System.out.println("[preview] Building " + mode + " ...");
             if (mode == Mode.ASSETS) {
-                for (String name : changes(previous, now)) {
+                for (String name : changed) {
                     Path out = site.resolve(name.substring("assets/".length()));
                     Files.createDirectories(out.getParent());
                     byte[] bytes = Files.readAllBytes(source.resolve(name));
                     if (!hash(bytes).equals(now.get(name).hash)) throw new IOException("Asset changed during build: " + name);
                     Files.write(out, bytes);
-                    // Keep the stage synchronized with the last successful snapshot.
                     Path staged = stage.resolve(name);
-                    Files.createDirectories(staged.getParent());
-                    Files.write(staged, bytes);
+                    Files.createDirectories(staged.getParent()); Files.write(staged, bytes);
                 }
                 verify(now);
             } else {
-                try {
-                    bake(now, mode == Mode.FULL, persistent);
-                } catch (Exception first) {
-                    actualMode = Mode.FULL;
-                    System.err.println("[preview] Bake failed: " + first + "; retry full build");
-                    if (persistent && mode == Mode.INCREMENTAL) {
-                        try { bake(now, true, true); }
-                        catch (Exception second) {
-                            System.err.println("[preview] Persistent full build failed: " + second + "; use memory mode");
-                            persistent = false; bake(now, true, false);
-                        }
-                    } else if (persistent) {
-                        persistent = false; bake(now, true, false);
-                    } else { throw first; }
+                // Each bake uses a fresh JVM, exactly as the successful GitHub CI v2 does.
+                // Never permanently stay in memory mode after one disk failure.
+                var candidates = mode == Mode.INCREMENTAL ? List.of("incremental-disk", "full-disk", "full-memory") : List.of("full-disk", "full-memory");
+                Exception last = null;
+                for (String candidate : candidates) {
+                    boolean full = !candidate.startsWith("incremental"), disk = candidate.endsWith("disk");
+                    try {
+                        counts = bake(now, full, disk, candidate);
+                        persistent = disk; actualMode = full ? Mode.FULL : Mode.INCREMENTAL;
+                        attempts.add(candidate + ": OK"); last = null; break;
+                    } catch (Exception error) {
+                        last = error; attempts.add(candidate + ": FAILED - " + diagnostic(error));
+                        System.out.println("[preview] " + candidate + " failed; see final summary");
+                    }
                 }
+                if (last != null) throw last;
             }
-            previous = now;
-            ready = true;
-            System.out.printf(Locale.ROOT, "[preview] Ready mode=%s (%.2fs)%n", actualMode, (System.nanoTime() - start)/1e9);
+            previous = now; ready = true; success = true;
         } catch (Exception error) {
             ready = false; previous = null;
-            System.err.println("[preview] Build failed; fix the source and Save again: " + error);
-            error.printStackTrace();
-        } finally { lock.writeLock().unlock(); }
+            attempts.add("build failed: " + diagnostic(error));
+        } finally {
+            StringBuilder summary = new StringBuilder();
+            summary.append("\n[preview] ===== BUILD SUMMARY =====\n");
+            summary.append("[preview] Planned: ").append(plan.mode()).append(" | ").append(plan.reason()).append('\n');
+            summary.append("[preview] Selected: ").append(mode).append(" | ").append(reason).append('\n');
+            summary.append("[preview] Changed: ").append(changed.size()).append(" | ").append(changed.stream().limit(10).toList()).append('\n');
+            if (!removed.isEmpty()) summary.append("[preview] Removed: ").append(removed).append('\n');
+            for (String attempt : attempts) summary.append("[preview] Attempt: ").append(attempt).append('\n');
+            summary.append("[preview] Database: ").append(persistent ? "disk" : "memory (disk will be retried)").append('\n');
+            summary.append("[preview] RENDER_COUNTS ").append(success ? counts : "unavailable (build failed)").append('\n');
+            summary.append("[preview] Logs: ").append(workspace.resolve("logs")).append('\n');
+            summary.append(String.format(Locale.ROOT, "[preview] %s mode=%s (%.2fs)%n", success ? "Ready" : "FAILED", actualMode, (System.nanoTime() - start)/1e9));
+            try { Files.writeString(workspace.resolve("last-build-summary.txt"), summary.toString()); }
+            catch (IOException error) { summary.append("[preview] Unable to save summary: ").append(error).append('\n'); }
+            System.out.print(summary); System.out.flush();
+            lock.writeLock().unlock();
+        }
     }
 
-    private void bake(Map<String, Entry> now, boolean full, boolean useDisk) throws Exception {
+    static String diagnostic(Throwable e) {
+        StringJoiner text = new StringJoiner(" <- ");
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        while (e != null && seen.add(e)) { text.add(e.toString().replaceAll("[\\r\\n]+", " ")); e = e.getCause(); }
+        return text.toString();
+    }
+
+    private String bake(Map<String, Entry> now, boolean full, boolean useDisk, String attempt) throws Exception {
         if (full) { deleteTree(site); deleteTree(db); deleteTree(stage); }
         Files.createDirectories(stage);
         if (!full && (!useDisk || previous == null)) throw new IOException("No verified persistent snapshot");
@@ -298,26 +341,56 @@ public class LocalPreview {
             if (!m.find()) throw new IOException("Missing metadata delimiter: " + name);
             Files.writeString(p, data.substring(0, m.start()) + "localContentRevision=" + revision + "\n" + data.substring(m.start()));
         }
-        var config = new JBakeConfigurationFactory().createDefaultJbakeConfiguration(stage.toFile(), site.toFile(), false);
-        config.setDatabaseStore(useDisk ? "plocal" : "memory");
-        config.setDatabasePath(db.getFileName().toString());
-        DBUtil.closeDataStore();
-        try {
-            var store = new VerifiedStore(config, !full && useDisk);
-            var engine = new DelegatingTemplateEngine(store, config);
-            var renderer = new SelectiveRenderer(store, config, !full && useDisk, expected, engine);
-            Utensils utensils = new Utensils();
-            utensils.setConfiguration(config);
-            utensils.setContentStore(store);
-            utensils.setCrawler(new Crawler(store, config));
-            utensils.setRenderer(renderer);
-            utensils.setAsset(new Asset(config));
-            Oven oven = new Oven(utensils);
-            oven.bake();
-            if (!oven.getErrors().isEmpty()) throw new IOException("JBake reported errors: " + oven.getErrors());
-            renderer.verify();
-        } finally { DBUtil.closeDataStore(); }
+        Path expectedFile = workspace.resolve("expected-renders.txt");
+        Files.write(expectedFile, expected, StandardCharsets.UTF_8);
+        Path logs = workspace.resolve("logs"); Files.createDirectories(logs);
+        Path log = logs.resolve(attempt + ".log");
+        String java = Path.of(System.getProperty("java.home"), "bin", System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java").toString();
+        var cmd = List.of(java, "--add-modules", "jdk.httpserver", "--class-path", System.getProperty("java.class.path"), launcher.toString(),
+                "--bake-worker", stage.toString(), site.toString(), db.getFileName().toString(), full ? "full" : "incremental", useDisk ? "disk" : "memory", expectedFile.toString());
+        Process process = new ProcessBuilder(cmd).directory(db.getParent().toFile()).redirectErrorStream(true).redirectOutput(log.toFile()).start();
+        // Stop a running worker if the preview JVM exits normally or is terminated.
+        Thread hook = new Thread(() -> { if (process.isAlive()) process.destroyForcibly(); });
+        Runtime.getRuntime().addShutdownHook(hook);
+        int exit;
+        try { exit = process.waitFor(); }
+        finally { if (process.isAlive()) process.destroyForcibly(); try { Runtime.getRuntime().removeShutdownHook(hook); } catch (IllegalStateException ignored) {} }
+        String counts = null, error = null;
+        Deque<String> tail = new ArrayDeque<>();
+        try (var lines = Files.lines(log, StandardCharsets.UTF_8)) {
+            for (var it = lines.iterator(); it.hasNext();) {
+                String line = it.next();
+                if (line.startsWith("[preview] RENDER_COUNTS ")) counts = line.substring("[preview] RENDER_COUNTS ".length());
+                if (line.startsWith("[worker] ERROR ")) error = line.substring("[worker] ERROR ".length());
+                tail.addLast(line); if (tail.size() > 8) tail.removeFirst();
+            }
+        }
+        if (exit != 0 || counts == null) throw new IOException("worker exit=" + exit + "; " + (error != null ? error : String.join(" | ", tail)) + "; log=" + log);
+        if (useDisk && !Files.isDirectory(db.resolve(db.getFileName()))) throw new IOException("Persistent database not found at " + db.resolve(db.getFileName()));
         verify(now);
+        return counts;
+    }
+
+    private static void worker(String[] args) throws Exception {
+        if (args.length != 7) throw new IllegalArgumentException("worker: source site db-name full|incremental disk|memory expected-file");
+        boolean incremental = args[4].equals("incremental");
+        var config = new JBakeConfigurationFactory().createDefaultJbakeConfiguration(new File(args[1]), new File(args[2]), false);
+        config.setDatabaseStore(args[5].equals("disk") ? "plocal" : "memory");
+        config.setDatabasePath(args[3]);
+        Set<String> expected = new TreeSet<>(Files.readAllLines(Path.of(args[6]), StandardCharsets.UTF_8));
+        var store = new VerifiedStore(config, incremental);
+        var engine = new DelegatingTemplateEngine(store, config);
+        var renderer = new SelectiveRenderer(store, config, incremental, expected, engine);
+        Utensils utensils = new Utensils();
+        utensils.setConfiguration(config); utensils.setContentStore(store);
+        utensils.setCrawler(new Crawler(store, config)); utensils.setRenderer(renderer); utensils.setAsset(new Asset(config));
+        Oven oven = new Oven(utensils);
+        oven.bake();
+        if (!oven.getErrors().isEmpty()) {
+            for (Throwable error : oven.getErrors()) error.printStackTrace();
+            throw new IOException("JBake reported " + oven.getErrors().size() + " error(s)", oven.getErrors().get(0));
+        }
+        renderer.verify();
     }
 
     static final class VerifiedStore extends ContentStore {
@@ -514,6 +587,10 @@ public class LocalPreview {
         check(expectedRenders(old, Map.of(name, a, "assets/css/site.css", new Entry("3", null))).isEmpty());
         check(expectedRenders(old, Map.of(name, a, "content/news/new.md", new Entry("5", m))).contains("article:news/new.html"));
         check(expectedRenders(old, Map.of(name, a, "content/news/中文.md", new Entry("6", m))).contains("article:news/%E4%B8%AD%E6%96%87.html"));
-        System.out.println("LocalPreview decision/expected-render tests passed (13 cases)");
+        check(plan(old, Map.of(name, new Entry("2", changed))).reason().contains("[tags]"));
+        check(plan(old, Map.of()).reason().contains("removed/renamed"));
+        check(plan(old, old).reason().contains("unchanged"));
+        check(ignored(Path.of("foo/.DS_Store")) && !ignored(Path.of("foo/article.md")));
+        System.out.println("LocalPreview decision/expected-render/diagnostic tests passed (17 cases)");
     }
 }
