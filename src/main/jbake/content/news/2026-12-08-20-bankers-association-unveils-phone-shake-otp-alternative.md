@@ -92,17 +92,6 @@ FIDO Alliance 將搖動裝置列為使用者在場確認（User Presence）的�
 
 <a href="https://fidoalliance.org/wp-content/uploads/2021/09/FIDO-White-Paper-Choosing-FIDO-Authenticators-for-Enterprise-Use-Cases.pdf?utm_source=howqpon.com" target="_blank" rel="noopener noreferrer">[FIDO 官方白皮書] ↗</a>
 
-## 技術演進
-
-| 年份 | 技術發展 |
-| --- | --- |
-| 2001 | 搖動裝置配對 |
-| 2007 | 密碼學安全認證 |
-| 2009 | 安全配對研究與金融交易專利 |
-| 2017 | 行為生物辨識 |
-| 2021 | 金融交易實體在場驗證 |
-| 2026 | 台灣銀行公會提出替代 OTP 方案 |
-
 ## 值得關注的問題
 
 - 搖動手機只能確認有人操作，還是能確認本人操作？
