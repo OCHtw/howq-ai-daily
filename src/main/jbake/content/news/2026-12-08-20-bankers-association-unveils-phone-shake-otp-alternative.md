@@ -35,7 +35,7 @@ preview=金管會希望金融業現在用OTP驗證轉帳匯款等金融服務的
 - 作者：Lars Erik Holmquist 等六位研究者
 - 發表：UbiComp 2001
 - 貢獻：利用兩台裝置共同搖晃產生的相似加速度訊號，自動建立裝置連線。
-- [論文](https://doi.org/10.1007/3-540-45427-6_10)
+- <a href="https://doi.org/10.1007/3-540-45427-6_10?utm_source=howqpon.com" target="_blank" rel="noopener noreferrer">[論文 ↗]</a>
 
 ### 2007｜導入密碼學安全認證
 
@@ -44,7 +44,7 @@ preview=金管會希望金融業現在用OTP驗證轉帳匯款等金融服務的
 - 作者：René Mayrhofer、Hans Gellersen
 - 發表：Pervasive 2007
 - 貢獻：利用加速度訊號進行特徵擷取、量化比對、金鑰建立與安全認證。
-- [論文](https://doi.org/10.1007/978-3-540-72037-9_9)
+- <a href="https://doi.org/10.1007/978-3-540-72037-9_9?utm_source=howqpon.com" target="_blank" rel="noopener noreferrer">[論文 ↗]</a>
 
 ### 2009｜完整的安全配對研究
 
@@ -53,7 +53,7 @@ preview=金管會希望金融業現在用OTP驗證轉帳匯款等金融服務的
 - 作者：René Mayrhofer、Hans Gellersen
 - 發表：IEEE Transactions on Mobile Computing
 - 貢獻：延伸 2007 年研究，完整分析密碼學協定、安全性與實驗結果。
-- [論文](https://doi.org/10.1109/TMC.2009.51)
+- <a href="https://doi.org/10.1109/TMC.2009.51?utm_source=howqpon.com" target="_blank" rel="noopener noreferrer">[論文 ↗]</a>
 
 
 ![ShaVe 與 ShaCK](/images/2026-12-08/how-shake-to-pair-security-authentication-works.webp)
@@ -67,7 +67,7 @@ preview=金管會希望金融業現在用OTP驗證轉帳匯款等金融服務的
 - 申請者：Visa
 - 專利編號：US8761809B2
 - 貢獻：將行動裝置的動作感測資料應用於金融交易認證。
-- [專利](https://patents.google.com/patent/US8761809B2/en)
+- <a href="https://patents.google.com/patent/US8761809B2/en?utm_source=howqpon.com" target="_blank" rel="noopener noreferrer">[專利 ↗]</a>
 
 ### 2017｜行為生物辨識
 
@@ -75,7 +75,8 @@ preview=金管會希望金融業現在用OTP驗證轉帳匯款等金融服務的
 
 - 發表：IEEE Transactions on Mobile Computing
 - 貢獻：利用個人搖動手機的行為特徵辨識使用者身分。
-- [論文](https://doi.org/10.1109/TMC.2017.2651820)
+- <a href="https://doi.org/10.1109/TMC.2017.2651820?utm_source=howqpon.com" target="_blank" rel="noopener noreferrer">[論文 ↗]</a>
+
 
 ### 2021｜金融交易實體在場驗證
 
@@ -83,13 +84,13 @@ preview=金管會希望金融業現在用OTP驗證轉帳匯款等金融服務的
 
 - 發表：IEEE Access
 - 貢獻：利用手機感測器與挑戰回應機制，降低惡意程式遠端操控金融交易的風險。
-- [論文](https://www.um.edu.mt/library/oar/handle/123456789/90836)
+- <a href="https://www.um.edu.mt/library/oar/handle/123456789/90836?utm_source=howqpon.com" target="_blank" rel="noopener noreferrer">[論文 ↗]</a>
 
 ### 2021｜FIDO 使用者在場確認
 
 FIDO Alliance 將搖動裝置列為使用者在場確認（User Presence）的方式之一，但明確區分在場確認與身分驗證（User Verification）。
 
-- [FIDO 官方白皮書](https://fidoalliance.org/wp-content/uploads/2021/09/FIDO-White-Paper-Choosing-FIDO-Authenticators-for-Enterprise-Use-Cases.pdf)
+<a href="https://fidoalliance.org/wp-content/uploads/2021/09/FIDO-White-Paper-Choosing-FIDO-Authenticators-for-Enterprise-Use-Cases.pdf?utm_source=howqpon.com" target="_blank" rel="noopener noreferrer">[FIDO 官方白皮書] ↗</a>
 
 ## 技術演進
 
