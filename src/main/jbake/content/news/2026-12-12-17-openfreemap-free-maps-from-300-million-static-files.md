@@ -5,7 +5,7 @@ source_date=2026-06-01
 type=news
 status=published
 category=系統開發
-tags=Tip,三方好
+tags=Tip,GIS
 source_name=RepoInside
 source_url=https://repoinside.com/hyperknot/openfreemap
 image=https://repoinside.com/api/og?title=OpenFreeMap%EF%BC%9A%E6%8A%8A%E3%80%8C3%20%E5%84%84%E5%80%8B%E5%B0%8F%E6%AA%94%E6%A1%88%E3%80%8D%E8%AE%8A%E6%88%90%E5%85%8D%E8%B2%BB%E5%9C%B0%E5%9C%96%E6%9C%8D%E5%8B%99%EF%BC%8C%E4%B8%80%E5%80%8B%E6%8B%86%E6%8E%89%20Tile%20Server%20%E7%9A%84%E7%98%8B%E7%8B%82%E5%B7%A5%E7%A8%8B&tags=
@@ -37,7 +37,7 @@ preview=OpenFreeMap 用一個瘋狂點子顛覆地圖服務：不跑 tile server
 <a href="https://openfreemap.org/?utm_source=howqpon.com" target="_blank" rel="noopener noreferrer">OpenFreeMap Blog ↗</a>
 
 
-## 把原本需要伺服器即時處理的地圖服務，變成單純的靜態檔案下載服務
+## 從伺服器即時處理的地圖服務，變成單純靜態檔案下載服務
 
 ### 傳統圖磚伺服器與 OpenFreeMap 的差異
 
