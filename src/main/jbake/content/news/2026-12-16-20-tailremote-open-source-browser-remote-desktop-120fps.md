@@ -1,6 +1,6 @@
 title=TailRemote 免費開源遠端桌面工具，僅 0.5MB、最高支援 120fps，打開瀏覽器就能遠端操控電腦
 date=2026-12-16
-dateModified=2026-12-17
+dateModified=2026-12-19
 source_date=2026-12-15
 type=news
 status=published
@@ -84,5 +84,23 @@ Tailscale 將控制平面（Control Plane）與資料平面（Data Plane）分�
 Headscale 負責節點註冊、身分驗證、公鑰分發、路由及存取控制。是 Tailscale 控制平面（Control Plane）的開源自架替代方案，使用 Tailscale Client 建立以 WireGuard 為基礎的加密網路。解決了第三方控制平面的信任與自主性問題。
 
 最大的優勢是自主掌握網路控制權，最大的缺點也是所有網路控制權集中在自己維護的伺服器。
+另外是對接Tailscale版本，且持續升級部分社群回饋門檻較高。
 
 ![Headscale ＋ Tailscale 基本安全架構](/images/2026-12-16/Headscale_Tailscale.webp)
+
+
+| 特色 | 說明 |
+| :--- | :--- |
+| **完全開源** | Headscale 伺服器原始碼公開 |
+| **自主部署** | 不必依賴 Tailscale 官方控制伺服器 |
+| **P2P 連線** | 透過 NAT 穿透，優先建立端點直連 |
+| **端對端加密** | 採用 WireGuard 加密通訊 |
+| **自建 DERP** | 可自行部署流量中繼伺服器 |
+| **ACL / Grants** | 控制裝置與使用者之間的存取權限 |
+| **MagicDNS** | 透過裝置名稱存取，不必記住 IP |
+| **Subnet Router** | 存取遠端區域網路 |
+| **Exit Node** | 指定裝置作為網際網路出口 |
+| **OIDC** | 整合外部身分驗證服務 |
+| **REST / gRPC API** | 可整合自建管理系統 |
+| **跨平台** | 搭配 Windows、macOS、Linux、Android、iOS 客戶端 |
+| **開源** | BSD-3-Clause 商業友善 |
