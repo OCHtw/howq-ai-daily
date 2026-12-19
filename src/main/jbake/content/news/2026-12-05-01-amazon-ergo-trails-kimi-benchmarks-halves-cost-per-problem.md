@@ -1,7 +1,7 @@
 title=跑分輸Kimi、解一題卻省一半以上 亞馬遜Ergo登全球開放模型第二
 date=2026-12-05
-dateModified=2026-12-05
-source_date=2026-12-19
+dateModified=2026-12-19
+source_date=2026-12-02
 type=news
 status=published
 category=AI模型
