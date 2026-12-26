@@ -1,6 +1,6 @@
 title=開源AI程式開發工具OpenCode捨棄Electron，改採Rust原生介面框架
-date=2026-12-25
-dateModified=2026-12-25
+date=2026-12-26
+dateModified=2026-12-26
 source_date=2026-12-21
 type=news
 status=published
