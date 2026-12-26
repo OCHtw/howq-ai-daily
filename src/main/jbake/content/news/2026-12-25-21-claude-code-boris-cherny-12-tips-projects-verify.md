@@ -1,6 +1,6 @@
 title=Claude Code最新12個技巧！Boris Cherny揭「放手工作流」：如何改用Projects、雲端自動跑？
-date=2026-12-25
-dateModified=2026-12-25
+date=2026-12-26
+dateModified=2026-12-26
 source_date=2026-12-24
 type=news
 status=published
